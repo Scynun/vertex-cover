@@ -114,48 +114,59 @@ def kernel(adj_in, mask):
     adj = list(adj_in)
     add = 0
     m = mask
-    changed = True
-    while changed and m:
-        changed = False
-        mm = m
-        while mm:
-            lsb = mm & -mm
-            v = lsb.bit_length() - 1
-            mm ^= lsb
-            if not m & lsb:
-                continue
-            nb = adj[v] & m
-            d = nb.bit_count()
-            if d == 0:
-                add += 1
-                m ^= lsb
-                changed = True
-            elif d == 1:
-                # A leaf is in some maximum independent set.
+    # Worklist: only vertices whose neighbourhood changed are rechecked.
+    stack = []
+    mm = m
+    while mm:
+        lsb = mm & -mm
+        stack.append(lsb.bit_length() - 1)
+        mm ^= lsb
+
+    def push_neighbours(nb_mask):
+        while nb_mask:
+            lsb = nb_mask & -nb_mask
+            stack.append(lsb.bit_length() - 1)
+            nb_mask ^= lsb
+
+    while stack:
+        v = stack.pop()
+        lsb = BIT[v]
+        if not m & lsb:
+            continue
+        nb = adj[v] & m
+        d = nb.bit_count()
+        if d == 0:
+            add += 1
+            m ^= lsb
+        elif d == 1:
+            # A leaf is in some maximum independent set.
+            w = nb.bit_length() - 1
+            add += 1
+            m &= ~(lsb | nb)
+            push_neighbours(adj[w] & m)
+        elif d == 2:
+            a_lsb = nb & -nb
+            a = a_lsb.bit_length() - 1
+            b = (nb ^ a_lsb).bit_length() - 1
+            if adj[a] & BIT[b]:
+                # Triangle corner: v replaces a or b in any optimum.
                 add += 1
                 m &= ~(lsb | nb)
-                changed = True
-            elif d == 2:
-                a_lsb = nb & -nb
-                a = a_lsb.bit_length() - 1
-                b = (nb ^ a_lsb).bit_length() - 1
-                if adj[a] & BIT[b]:
-                    # Triangle corner: v replaces a or b in any optimum.
-                    add += 1
-                    m &= ~(lsb | nb)
-                else:
-                    # Fold a, v, b into the single vertex v.
-                    new_nb = (adj[a] | adj[b]) & m & ~(lsb | nb)
-                    adj[v] = new_nb
-                    nn = new_nb
-                    while nn:
-                        u_lsb = nn & -nn
-                        u = u_lsb.bit_length() - 1
-                        nn ^= u_lsb
-                        adj[u] = (adj[u] & ~nb) | lsb
-                    m &= ~nb
-                    add += 1
-                changed = True
+                push_neighbours((adj[a] | adj[b]) & m)
+            else:
+                # Fold a, v, b into the single vertex v.
+                new_nb = (adj[a] | adj[b]) & m & ~(lsb | nb)
+                adj[v] = new_nb
+                nn = new_nb
+                while nn:
+                    u_lsb = nn & -nn
+                    u = u_lsb.bit_length() - 1
+                    nn ^= u_lsb
+                    adj[u] = (adj[u] & ~nb) | lsb
+                m &= ~nb
+                add += 1
+                push_neighbours(new_nb)
+                stack.append(v)
     return add, adj, m
 
 
@@ -187,8 +198,26 @@ def matching(adj, side_a, side_b):
         mm ^= lsb
         left.append(((adj[v] & side_b).bit_count(), v))
     left.sort()
+    # Greedy maximal matching first; Kuhn then only has to augment the
+    # left vertices it left unmatched, which keeps dense bipartite
+    # components (complete bipartite, crowns) near-linear in practice.
     res = 0
+    unmatched = []
     for _, u in left:
+        nb = adj[u] & side_b
+        placed = False
+        while nb:
+            lsb = nb & -nb
+            w = lsb.bit_length() - 1
+            nb ^= lsb
+            if w not in match:
+                match[w] = u
+                res += 1
+                placed = True
+                break
+        if not placed:
+            unmatched.append(u)
+    for u in unmatched:
         if try_k(u, set()):
             res += 1
     return res
