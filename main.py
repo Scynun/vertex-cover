@@ -8,16 +8,20 @@ stdin/stdout so the public sample can be checked by hand.
 Method, per graph (adjacency as 40-bit masks):
   * split into connected components and solve each apart;
   * a bipartite component is answered by Koenig's theorem (size of a
-    maximum matching, Kuhn's algorithm);
+    maximum matching, greedy first then Kuhn augmentation);
   * any other component is kernelised first: isolated vertices and leaves
     join a maximum independent set, a degree-2 vertex whose neighbours are
     adjacent does too, and a degree-2 vertex with non-adjacent neighbours
     is folded into one vertex (each step is exact for the independent-set
     size, and cover = vertices - independent set);
   * the remaining core is solved as a maximum clique in the complement
-    graph with a Tomita-style branch and bound: a greedy clique as the
-    incumbent, a sequential colouring of the root candidates in degree
-    order, and greedy colouring bounds inside the search.
+    graph with a Tomita-style branch and bound: a sequential colouring of
+    the root candidates in degree order gives the bound, a dynamic
+    min-degree greedy independent set improved by (1,2)-swaps gives the
+    incumbent, and greedy colouring bounds prune inside the search.
+    Colourings are packed into single integers (vertex | colour << 6)
+    and the candidate prefix masks are maintained incrementally while
+    branching, so a search node allocates one small list.
 """
 
 import os
@@ -39,56 +43,21 @@ def alpha_clique(adj, mask):
     cadj = [0] * 40
     for _, v in verts:
         cadj[v] = mask & ~adj[v] & ~BIT[v]
-    # Greedy clique in the complement, lowest original degree first.
+    # Greedy independent set, lowest degree first.
     cand = mask
     best = 0
+    best_set = 0
     for _, v in verts:
         if cand & BIT[v]:
             best += 1
+            best_set |= BIT[v]
             cand &= cadj[v]
             if not cand:
                 break
-    best = [best]
-
-    def color_sort(p):
-        # Greedy proper colouring of the complement induced by p;
-        # returns vertices ordered by colour with their colour numbers.
-        order = []
-        colors = []
-        color = 0
-        uncolored = p
-        while uncolored:
-            color += 1
-            avail = uncolored
-            while avail:
-                lsb = avail & -avail
-                v = lsb.bit_length() - 1
-                order.append(v)
-                colors.append(color)
-                uncolored ^= lsb
-                avail &= ~lsb
-                avail &= ~cadj[v]
-        return order, colors
-
-    def expand(rsize, order, colors):
-        for i in range(len(order) - 1, -1, -1):
-            if rsize + colors[i] <= best[0]:
-                return
-            cv = cadj[order[i]]
-            newp = 0
-            for u in order[:i]:
-                if cv & BIT[u]:
-                    newp |= BIT[u]
-            if newp:
-                o, c = color_sort(newp)
-                expand(rsize + 1, o, c)
-            elif rsize + 1 > best[0]:
-                best[0] = rsize + 1
-
-    # Root colouring: sequential smallest-colour assignment in degree
-    # order, which bounds tighter than the plain greedy colouring here.
+    # Root colouring of the complement: sequential smallest-colour
+    # assignment in degree order bounds tighter than greedy colouring.
     classes = []
-    col = {}
+    col = [0] * 40
     for _, v in verts:
         cv = cadj[v]
         for i, cm in enumerate(classes):
@@ -99,10 +68,125 @@ def alpha_clique(adj, mask):
         else:
             classes.append(BIT[v])
             col[v] = len(classes)
-    if len(classes) > best[0]:
-        order = sorted((v for _, v in verts), key=col.__getitem__)
-        expand(0, order, [col[v] for v in order])
-    return best[0]
+    bound = len(classes)
+    if bound <= best:
+        return best
+    # The incumbent heuristics below pay off only on larger, sparser
+    # cores; on small or dense cores the static greedy is already
+    # close and the search is cheap either way.
+    hard = len(verts) >= 22 and sum(d for d, _ in verts) <= len(verts) ** 2 // 2
+    # Dynamic min-degree greedy: repeatedly take a vertex of fewest
+    # neighbours among those left.  Abandon it as soon as it can no
+    # longer beat the incumbent (its set may still feed the swaps).
+    cand = mask
+    b = 0
+    iset = 0
+    while cand and hard:
+        if b + cand.bit_count() <= best:
+            break
+        mm = cand
+        bv = -1
+        bd = 99
+        while mm:
+            lsb = mm & -mm
+            v = lsb.bit_length() - 1
+            mm ^= lsb
+            d = (adj[v] & cand).bit_count()
+            if d < bd:
+                bd = d
+                bv = v
+                if d <= 1:
+                    break
+        b += 1
+        iset |= BIT[bv]
+        cand &= cadj[bv]
+    if b > best:
+        best = b
+        best_set = iset
+        if best >= bound:
+            return best
+    # (1,2)-swap improvement of the incumbent independent set: a vertex
+    # of the set whose outside neighbours with no other set neighbour
+    # contain two non-adjacent vertices can be replaced by both.
+    iset = best_set
+    for _ in range(20 if hard else 0):
+        mm = mask & ~iset
+        while mm:
+            lsb = mm & -mm
+            v = lsb.bit_length() - 1
+            mm ^= lsb
+            if not adj[v] & iset:
+                iset |= lsb
+        groups = {}
+        mm = mask & ~iset
+        while mm:
+            lsb = mm & -mm
+            v = lsb.bit_length() - 1
+            mm ^= lsb
+            nb = adj[v] & iset
+            if nb and not nb & (nb - 1):
+                w = nb.bit_length() - 1
+                groups[w] = groups.get(w, 0) | lsb
+        done = False
+        for w, grp in groups.items():
+            mm = grp
+            while mm and not done:
+                lsb = mm & -mm
+                u = lsb.bit_length() - 1
+                mm ^= lsb
+                rest = grp & ~adj[u] & ~lsb
+                if rest:
+                    v = (rest & -rest).bit_length() - 1
+                    iset = (iset & ~BIT[w]) | BIT[u] | BIT[v]
+                    done = True
+            if done:
+                break
+        if not done:
+            break
+    if iset.bit_count() > best:
+        best = iset.bit_count()
+        if best >= bound:
+            return best
+
+    def color_sort(p):
+        # Greedy proper colouring of the complement induced by p;
+        # returns vertices packed with their colour numbers, colour
+        # classes in increasing order.
+        packed = []
+        append = packed.append
+        color = 0
+        uncolored = p
+        while uncolored:
+            color += 1
+            avail = uncolored
+            cs = color << 6
+            while avail:
+                lsb = avail & -avail
+                v = lsb.bit_length() - 1
+                append(v | cs)
+                uncolored ^= lsb
+                avail &= ~(cadj[v] | lsb)
+        return packed
+
+    def expand(rsize, packed, p):
+        nonlocal best
+        rem = p
+        for i in range(len(packed) - 1, -1, -1):
+            pc = packed[i]
+            if rsize + (pc >> 6) <= best:
+                return
+            v = pc & 63
+            newp = rem & cadj[v]
+            rem ^= BIT[v]
+            if newp:
+                if rsize + 1 + newp.bit_count() > best:
+                    expand(rsize + 1, color_sort(newp), newp)
+            elif rsize + 1 > best:
+                best = rsize + 1
+
+    order = sorted((v for _, v in verts), key=col.__getitem__)
+    expand(0, [v | (col[v] << 6) for v in order], mask)
+    return best
 
 
 def kernel(adj_in, mask):
@@ -174,7 +258,7 @@ def matching(adj, side_a, side_b):
     """Maximum bipartite matching size (Kuhn), smaller side on the left."""
     if side_a.bit_count() > side_b.bit_count():
         side_a, side_b = side_b, side_a
-    match = {}  # right vertex -> left vertex
+    match = [-1] * 40  # right vertex -> left vertex
 
     def try_k(u, seen):
         nb = adj[u] & side_b
@@ -182,10 +266,10 @@ def matching(adj, side_a, side_b):
             lsb = nb & -nb
             w = lsb.bit_length() - 1
             nb ^= lsb
-            if w in seen:
+            if seen >> w & 1:
                 continue
-            seen.add(w)
-            if w not in match or try_k(match[w], seen):
+            seen |= lsb
+            if match[w] < 0 or try_k(match[w], seen):
                 match[w] = u
                 return True
         return False
@@ -210,7 +294,7 @@ def matching(adj, side_a, side_b):
             lsb = nb & -nb
             w = lsb.bit_length() - 1
             nb ^= lsb
-            if w not in match:
+            if match[w] < 0:
                 match[w] = u
                 res += 1
                 placed = True
@@ -218,7 +302,7 @@ def matching(adj, side_a, side_b):
         if not placed:
             unmatched.append(u)
     for u in unmatched:
-        if try_k(u, set()):
+        if try_k(u, 0):
             res += 1
     return res
 
@@ -281,9 +365,11 @@ def solve(data):
         n, m = nums[i], nums[i + 1]
         i += 2
         adj = [0] * n
-        seg = nums[i:i + 2 * m]
-        i += 2 * m
-        for u, v in zip(seg[::2], seg[1::2]):
+        end = i + 2 * m
+        while i < end:
+            u = nums[i]
+            v = nums[i + 1]
+            i += 2
             adj[u] |= BIT[v]
             adj[v] |= BIT[u]
         out.append(str(cover_size(adj)))
